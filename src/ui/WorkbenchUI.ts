@@ -13,7 +13,21 @@ import {
   RecoilOutput,
 } from '../sim/types.ts';
 import { MUZZLE_DEVICES, WEAPON_PRESETS } from '../sim/presets.ts';
-import { CameraMode } from '../render/OpticViewport.ts';
+import { CameraMode, FollowBulletTelemetry } from '../render/OpticViewport.ts';
+
+const CAMERA_MODE_ORDER: readonly CameraMode[] = [
+  'OPTIC_LOS',
+  'BENCH_3_4',
+  'TARGET_CAM',
+  'FOLLOW_BULLET',
+];
+
+const CAMERA_MODE_LABELS: Record<CameraMode, string> = {
+  OPTIC_LOS: 'Optic LOS',
+  BENCH_3_4: 'Bench 3/4',
+  TARGET_CAM: 'Target Cam',
+  FOLLOW_BULLET: 'Follow Bullet',
+};
 
 export interface WorkbenchCallbacks {
   onSelectPreset: (presetId: string) => void;
@@ -38,6 +52,8 @@ export interface WorkbenchCallbacks {
   onTimeScaleChanged: (scale: number) => void;
   onLasersChanged: (visible: boolean) => void;
   onCameraModeChanged: (mode: CameraMode) => void;
+  onTargetCamZoomChanged: (zoom: number) => void;
+  onFollowAutoSlowMoChanged: (enabled: boolean) => void;
 }
 
 export interface GuiState {
@@ -56,6 +72,8 @@ export interface GuiState {
   timeScale: number;
   showLasers: boolean;
   cameraMode: CameraMode;
+  targetCamZoom: number;
+  followAutoSlowMo: boolean;
 }
 
 export class WorkbenchUI {
@@ -79,7 +97,9 @@ export class WorkbenchUI {
   private readonly impactSummaryEl: HTMLDivElement;
   private readonly logPanel: HTMLDivElement;
   private readonly logListEl: HTMLDivElement;
+  private readonly followHudEl: HTMLDivElement;
   private readonly turretGroupEl: HTMLDivElement;
+  private readonly cameraCycleBtn: HTMLButtonElement;
 
   private readonly settingsToggleBtn: HTMLButtonElement;
   private readonly dopeToggleBtn: HTMLButtonElement;
@@ -87,6 +107,7 @@ export class WorkbenchUI {
 
   private zoomController!: ReturnType<GUI['add']>;
   private barrelController!: ReturnType<GUI['add']>;
+  private cameraModeController!: ReturnType<GUI['add']>;
   private lastLogLength = -1;
   private lastSightKey = '';
 
@@ -185,6 +206,11 @@ export class WorkbenchUI {
     stage.appendChild(this.logPanel);
     this.logListEl = this.logPanel.querySelector('.log-list')!;
 
+    // Follow Bullet live telemetry overlay (hidden unless Follow Bullet is active)
+    this.followHudEl = document.createElement('div');
+    this.followHudEl.className = 'follow-hud hidden-panel';
+    stage.appendChild(this.followHudEl);
+
     // lil-gui Host
     const guiHost = document.createElement('div');
     guiHost.className = 'gui-host';
@@ -206,6 +232,8 @@ export class WorkbenchUI {
       timeScale: 1.0,
       showLasers: true,
       cameraMode: 'OPTIC_LOS',
+      targetCamZoom: 1.0,
+      followAutoSlowMo: true,
     };
 
     this.gui = new GUI({ container: guiHost, title: 'Workbench Controls', width: 256 });
@@ -234,6 +262,14 @@ export class WorkbenchUI {
       () => this.callbacks.onIntent('PRIMARY_RELEASED')
     );
     actionGroup.appendChild(fireBtn);
+
+    // Quick-cycle Camera Mode button on HUD / mobile thumb bar
+    this.cameraCycleBtn = this.makePointerClickBtn(
+      `Cam: ${CAMERA_MODE_LABELS[this.guiState.cameraMode]}`,
+      'wb-btn accent-btn',
+      () => this.cycleCameraMode()
+    );
+    actionGroup.appendChild(this.cameraCycleBtn);
 
     actionGroup.appendChild(
       this.makePointerClickBtn('Manipulate / Cycle', 'wb-btn', () =>
@@ -301,7 +337,7 @@ export class WorkbenchUI {
       .onChange((val: number) => this.callbacks.onZoomChanged(val));
 
     this.gui
-      .add(this.guiState, 'targetDistanceM', 10, 800, 5)
+      .add(this.guiState, 'targetDistanceM', 10, 2000, 10)
       .name('Target Dist (m)')
       .onChange((val: number) => this.callbacks.onTargetDistanceChanged(val));
 
@@ -375,13 +411,61 @@ export class WorkbenchUI {
       .name('LOS / Bore Lasers')
       .onChange((val: boolean) => this.callbacks.onLasersChanged(val));
 
-    this.gui
+    this.cameraModeController = this.gui
       .add(this.guiState, 'cameraMode', {
-        'Optic LOS View': 'OPTIC_LOS',
-        'Bench 3/4 View': 'BENCH_3_4',
+        'Optic LOS': 'OPTIC_LOS',
+        'Bench 3/4': 'BENCH_3_4',
+        'Target Cam': 'TARGET_CAM',
+        'Follow Bullet': 'FOLLOW_BULLET',
       })
       .name('Camera Mode')
-      .onChange((val: CameraMode) => this.callbacks.onCameraModeChanged(val));
+      .onChange((val: CameraMode) => {
+        this.syncCameraModeButton(val);
+        this.callbacks.onCameraModeChanged(val);
+      });
+
+    this.gui
+      .add(this.guiState, 'targetCamZoom', 1.0, 4.0, 0.1)
+      .name('Target Cam Zoom')
+      .onChange((val: number) => this.callbacks.onTargetCamZoomChanged(val));
+
+    this.gui
+      .add(this.guiState, 'followAutoSlowMo')
+      .name('Follow Auto Slow-Mo')
+      .onChange((val: boolean) => this.callbacks.onFollowAutoSlowMoChanged(val));
+  }
+
+  private cycleCameraMode(): void {
+    const idx = CAMERA_MODE_ORDER.indexOf(this.guiState.cameraMode);
+    const next = CAMERA_MODE_ORDER[(idx + 1) % CAMERA_MODE_ORDER.length];
+    this.guiState.cameraMode = next;
+    this.cameraModeController.updateDisplay();
+    this.syncCameraModeButton(next);
+    this.callbacks.onCameraModeChanged(next);
+  }
+
+  private syncCameraModeButton(mode: CameraMode): void {
+    this.cameraCycleBtn.textContent = `Cam: ${CAMERA_MODE_LABELS[mode]}`;
+  }
+
+  updateFollowHud(telemetry: FollowBulletTelemetry): void {
+    if (this.guiState.cameraMode !== 'FOLLOW_BULLET' || !telemetry.active) {
+      this.followHudEl.classList.add('hidden-panel');
+      return;
+    }
+    this.followHudEl.classList.remove('hidden-panel');
+    const isImpact = telemetry.phase === 'IMPACT_HOLD';
+    this.followHudEl.classList.toggle('impact-phase', isImpact);
+    const tag = isImpact
+      ? `IMPACT (${telemetry.hitSurface === 'CALIBRATION_BOARD' ? 'BOARD' : 'GROUND'})`
+      : 'IN FLIGHT';
+    this.followHudEl.innerHTML = `
+      <span><strong>${tag}</strong></span>
+      <span>Dist ${telemetry.distanceTraveledM.toFixed(1)} m</span>
+      <span>Vel ${telemetry.velocityMs.toFixed(1)} m/s</span>
+      <span>KE ${telemetry.kineticEnergyJ.toFixed(0)} J</span>
+      <span>ToF ${telemetry.timeOfFlightSec.toFixed(3)} s</span>
+    `;
   }
 
   syncWeaponControls(weapon: BaseWeapon): void {

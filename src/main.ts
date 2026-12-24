@@ -28,6 +28,7 @@ const projectileSystem = new ProjectileSystem();
 let weapon = new BaseWeapon(WEAPON_PRESETS[0], ballisticsSettings);
 let targetDistanceM = 100;
 let timeScale = 1.0;
+let followAutoSlowMo = true;
 let groupStats: GroupStats | null = null;
 let cachedDopeTable: DopeEntry[] = [];
 let cachedTargetDope: DopeEntry | null = null;
@@ -207,6 +208,14 @@ const ui = new WorkbenchUI(mountEl, weapon, ballisticsSettings, {
     viewport.setCameraMode(mode);
     reticle.setVisible(mode === 'OPTIC_LOS');
   },
+
+  onTargetCamZoomChanged(zoom: number) {
+    viewport.setTargetCamZoom(zoom);
+  },
+
+  onFollowAutoSlowMoChanged(enabled: boolean) {
+    followAutoSlowMo = enabled;
+  },
 });
 
 const viewport = new OpticViewport(ui.canvasHost);
@@ -214,6 +223,7 @@ const reticle = new ReticleOverlay(ui.canvasHost);
 
 viewport.setLasersVisible(ui.guiState.showLasers);
 viewport.setCameraMode(ui.guiState.cameraMode);
+viewport.setTargetCamZoom(ui.guiState.targetCamZoom);
 reticle.setVisible(ui.guiState.cameraMode === 'OPTIC_LOS');
 
 // Resize & orientationchange handling (iOS Safari + Desktop)
@@ -240,7 +250,16 @@ function frame(nowMs: number): void {
 
   const rawDt = Math.min(0.05, Math.max(0, (nowMs - lastFrameMs) / 1000));
   lastFrameMs = nowMs;
-  const simDt = rawDt * timeScale;
+
+  // Follow Auto Slow-Mo: drop effective playback to 0.25x while a followed bullet is in flight
+  const inFlightFollowSlowMo =
+    viewport.activeCameraMode === 'FOLLOW_BULLET' &&
+    followAutoSlowMo &&
+    projectileSystem.activeProjectiles.length > 0;
+  const effectiveTimeScale = inFlightFollowSlowMo
+    ? Math.min(timeScale, 0.25)
+    : timeScale;
+  const simDt = rawDt * effectiveTimeScale;
 
   // 1. Step weapon & capture any full-auto cyclic shots
   const autoShots = weapon.update(simDt, ballisticsSettings);
@@ -266,10 +285,11 @@ function frame(nowMs: number): void {
   const vFovRad = viewport.computeOpticVerticalFovRad(weapon);
   reticle.update(weapon, vFovRad);
 
-  // 5. Update telemetry HUD
+  // 5. Update telemetry HUD & Follow Bullet readout
   const impacts = projectileSystem.impacts;
   const lastImpact = impacts.length > 0 ? impacts[impacts.length - 1] : null;
   ui.updateTelemetry(rawDt, weapon, cachedDopeTable, targetDistanceM, lastImpact, groupStats);
+  ui.updateFollowHud(viewport.followTelemetry);
 }
 
 requestAnimationFrame(frame);

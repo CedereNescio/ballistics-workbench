@@ -119,7 +119,7 @@ export const OPTIC_PRECISION_4_16X: OpticProfile = {
   baseZeroDistanceMeters: 100,
   steppedDistancesMeters: [100],
   clickValueMil: 0.1,
-  elevationTravelMil: { min: -2, max: 25 },
+  elevationTravelMil: { min: -2, max: 45 },
   windageTravelMil: { min: -10, max: 10 },
   massKg: 0.92,
 };
